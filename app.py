@@ -75,13 +75,36 @@ def _save_password_hash(hash_value):
     finally:
         db.close()
 
+def _get_username():
+    """Return the stored login name, or the default AUTH_USER."""
+    db = sqlite3.connect(DATABASE)
+    try:
+        row = db.execute("SELECT value FROM settings WHERE key = 'username'").fetchone()
+        if row:
+            return row[0]
+    except Exception:
+        pass
+    return AUTH_USER
+
+def _save_username(name):
+    """Persist a login name to the settings table."""
+    db = sqlite3.connect(DATABASE)
+    try:
+        db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                   ("username", name))
+        db.commit()
+    except Exception:
+        db.rollback()
+    finally:
+        db.close()
+
 def verify_password(password):
     """Return True if password matches the stored hash or the default."""
     stored = _get_password_hash()
     return check_password_hash(stored, password)
 
 def is_logged_in():
-    return session.get("user") == AUTH_USER
+    return session.get("username") == _get_username()
 
 @app.before_request
 def require_login():
@@ -96,8 +119,9 @@ def login():
     if request.method == "POST":
         user = request.form.get("user", "").strip()
         password = request.form.get("password", "")
-        if user == AUTH_USER and verify_password(password):
-            session["user"] = AUTH_USER
+        current_user = _get_username()
+        if user == current_user and verify_password(password):
+            session["username"] = current_user
             return redirect("/")
         return render_template_string(LOGIN_TEMPLATE, error="Неверный логин или пароль")
     return render_template_string(LOGIN_TEMPLATE, error=None)
@@ -107,27 +131,43 @@ def logout():
     session.clear()
     return redirect("/login")
 
-
 @app.route("/profile", methods=["GET", "POST"])
 def profile():
-    """Show the profile page and handle password change."""
+    """Show the profile page and handle password / username change."""
     ok = error = None
+    current_user = _get_username()
     if request.method == "POST":
-        current = request.form.get("current", "")
-        new = request.form.get("new", "")
-        confirm = request.form.get("confirm", "")
-        if not verify_password(current):
-            error = "Текущий пароль неверен."
-        elif len(new) < 6:
-            error = "Новый пароль должен содержать минимум 6 символов."
-        elif new != confirm:
-            error = "Новый пароль и подтверждение не совпадают."
-        else:
-            _save_password_hash(generate_password_hash(new))
-            ok = "Пароль успешно изменён. Используйте его при следующем входе."
+        action = request.form.get("action", "")
+
+        if action == "change_password":
+            current_pw = request.form.get("current", "")
+            new_pw = request.form.get("new", "")
+            confirm_pw = request.form.get("confirm", "")
+            if not verify_password(current_pw):
+                error = "Текущий пароль неверен."
+            elif len(new_pw) < 6:
+                error = "Новый пароль должен содержать минимум 6 символов."
+            elif new_pw != confirm_pw:
+                error = "Новый пароль и подтверждение не совпадают."
+            else:
+                _save_password_hash(generate_password_hash(new_pw))
+                ok = "Пароль успешно изменён. Используйте его при следующем входе."
+
+        elif action == "change_username":
+            current_un = request.form.get("current_user", "").strip()
+            new_un = request.form.get("new_user", "").strip()
+            if current_un != current_user:
+                error = "Текущий логин неверен."
+            elif len(new_un) < 3:
+                error = "Новый логин должен содержать минимум 3 символа."
+            else:
+                session["username"] = new_un
+                _save_username(new_un)
+                ok = "Логин успешно изменён. Вы не вышли из системы."
+
     return render_template_string(
         PROFILE_TEMPLATE,
-        user=session.get("user"),
+        user=current_user,
         ok=ok,
         error=error,
         active="profile",
@@ -365,8 +405,17 @@ PROFILE_TEMPLATE = page_shell("CRM — Профиль") + """
 
   <p class="muted">Логин: <b>{{ user }}</b></p>
 
+  <h2>Сменить логин</h2>
+  <form method="post" action="/profile">
+    <input type="hidden" name="action" value="change_username">
+    <input type="text" name="current_user" value="{{ user }}" placeholder="Текущий логин" required>
+    <input type="text" name="new_user" placeholder="Новый логин (мин. 3 символа)" minlength="3" required>
+    <button type="submit">Сохранить новый логин</button>
+  </form>
+
   <h2>Сменить пароль</h2>
   <form method="post" action="/profile">
+    <input type="hidden" name="action" value="change_password">
     <input type="password" name="current" placeholder="Текущий пароль" autocomplete="current-password" required>
     <input type="password" name="new" placeholder="Новый пароль (мин. 6 символов)" autocomplete="new-password" required>
     <input type="password" name="confirm" placeholder="Повторите новый пароль" autocomplete="new-password" required>
