@@ -62,19 +62,17 @@ BADGE_CLASSES = {"Новый": "badge-new", "В работе": "badge-work", "В
 # Name shown at the top of every invoice PDF
 BUSINESS_NAME = "Мой Бизнес"
 
-# TrueType fonts with Cyrillic support (fpdf2 built-in fonts are Latin-1 only)
-FONT_DIR = "C:/Windows/Fonts"
-REGULAR_FONT_CANDIDATES = ["arial.ttf", "calibri.ttf", "segoeui.ttf", "tahoma.ttf"]
-BOLD_FONT_CANDIDATES = ["arialbd.ttf", "calibrib.ttf", "seguib.ttf", "tahomabd.ttf"]
+# TrueType fonts with Cyrillic support are bundled inside the project (fonts/),
+# so PDF generation works on any OS — Windows, Linux servers, Docker, etc.
+# fpdf2 built-in fonts (helvetica/times) are Latin-1 only and cannot render Cyrillic.
+FONT_DIR = os.path.join(BASE_DIR, "fonts")
+REGULAR_FONT = os.path.join(FONT_DIR, "PT_Sans-Regular.ttf")
+BOLD_FONT = os.path.join(FONT_DIR, "PT_Sans-Bold.ttf")
 
 
-def _pick_font(candidates):
-    """Return the first font file that exists on this system, or None."""
-    for name in candidates:
-        path = os.path.join(FONT_DIR, name)
-        if os.path.exists(path):
-            return path
-    return None
+def _pick_font(path):
+    """Return the font path if the file exists, otherwise None."""
+    return path if os.path.exists(path) else None
 
 
 # --- Database helpers -------------------------------------------------------
@@ -443,14 +441,14 @@ def money(value):
 
 def make_invoice_pdf(order, client_name):
     """Build a printable A4 invoice for one order and return PDF bytes."""
-    regular = _pick_font(REGULAR_FONT_CANDIDATES)
+    regular = _pick_font(REGULAR_FONT)
     if regular is None:  # fpdf2 needs a Unicode TTF font to render Cyrillic
-        abort(500, "Не найден шрифт (Arial) для формирования PDF")
+        abort(500, "Не найден файл шрифта fonts/PT_Sans-Regular.ttf")
 
     pdf = FPDF(format="A4")
     pdf.set_auto_page_break(auto=True, margin=20)
     pdf.add_font("Main", "", regular)
-    pdf.add_font("Main", "B", _pick_font(BOLD_FONT_CANDIDATES) or regular)
+    pdf.add_font("Main", "B", _pick_font(BOLD_FONT) or regular)
     pdf.add_page()
 
     # Blue title bar
