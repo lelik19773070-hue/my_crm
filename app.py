@@ -42,13 +42,13 @@ app.secret_key = _load_secret_key()
 
 # --- Default credentials (overridable via env) --------------------------------
 AUTH_USER = os.environ.get("CRM_USER", "admin")
-DEFAULT_PASSWORD_HASH = None  # filled lazily on first login
+DEFAULT_PASSWORD = "admin123"          # пароль по умолчанию (меняй здесь)
+# Если True — при каждом старте пароль принудительно сбрасывается на DEFAULT_PASSWORD.
+# Поставь False после того, как восстановишь доступ, чтобы смена пароля сохранялась.
+RESET_PASSWORD_ON_START = True
 
 def _default_password_hash():
-    global DEFAULT_PASSWORD_HASH
-    if DEFAULT_PASSWORD_HASH is None:
-        DEFAULT_PASSWORD_HASH = generate_password_hash("admin123")
-    return DEFAULT_PASSWORD_HASH
+    return generate_password_hash(DEFAULT_PASSWORD)
 
 # --- Session-based auth helpers ------------------------------------------------
 
@@ -227,6 +227,13 @@ def init_db():
         """
     )
     conn.commit()
+    # Force-reset password on startup (useful after lockout / DB reset on free hosting)
+    if RESET_PASSWORD_ON_START:
+        try:
+            conn.execute("DELETE FROM settings WHERE key = 'password_hash'")
+            conn.commit()
+        except Exception:
+            pass
     conn.close()
 
 
