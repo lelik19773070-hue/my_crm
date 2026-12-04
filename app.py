@@ -1,12 +1,14 @@
 # Simple CRM: clients + orders (Flask + SQLite)
 import os
+import secrets
 import smtplib
 import sqlite3
 from email.message import EmailMessage
 from io import BytesIO
 from urllib.parse import quote
 
-from flask import Flask, abort, g, redirect, render_template_string, request, send_file
+from flask import Flask, abort, g, redirect, render_template_string, request, send_file, session
+from werkzeug.security import check_password_hash, generate_password_hash
 from fpdf import FPDF
 
 app = Flask(__name__)
@@ -15,30 +17,120 @@ app = Flask(__name__)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATABASE = os.path.join(BASE_DIR, "crm.db")
 
-# --- HTTP Basic Auth ---------------------------------------------------------
+# --- Session secret key ------------------------------------------------------
+# Stored in a local file so sessions survive container restarts (if FS is preserved).
+# Override via CRM_SECRET_KEY env var.
+def _load_secret_key():
+    key = os.environ.get("CRM_SECRET_KEY")
+    if key:
+        return key
+    path = os.path.join(BASE_DIR, ".crm_secret")
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                k = f.read().strip()
+                if k:
+                    return k
+        key = secrets.token_hex(32)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(key)
+        return key
+    except OSError:
+        return secrets.token_hex(32)
 
-from base64 import b64encode
+app.secret_key = _load_secret_key()
 
-AUTH_USER = "admin"
-AUTH_PASS = "admin123"
-_AUTH_HEADER = "Basic " + b64encode(f"{AUTH_USER}:{AUTH_PASS}".encode()).decode()
+# --- Default credentials (overridable via env) --------------------------------
+AUTH_USER = os.environ.get("CRM_USER", "admin")
+DEFAULT_PASSWORD_HASH = None  # filled lazily on first login
 
+def _default_password_hash():
+    global DEFAULT_PASSWORD_HASH
+    if DEFAULT_PASSWORD_HASH is None:
+        DEFAULT_PASSWORD_HASH = generate_password_hash("admin123")
+    return DEFAULT_PASSWORD_HASH
+
+# --- Session-based auth helpers ------------------------------------------------
+
+def _get_password_hash():
+    """Return the stored password hash for AUTH_USER, or the default."""
+    db = sqlite3.connect(DATABASE)
+    try:
+        row = db.execute("SELECT value FROM settings WHERE key = ?", ("password_hash",)).fetchone()
+        if row:
+            return row[0]
+    except Exception:
+        pass
+    return _default_password_hash()
+
+def _save_password_hash(hash_value):
+    """Persist a password hash to the settings table."""
+    db = sqlite3.connect(DATABASE)
+    try:
+        db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                   ("password_hash", hash_value))
+        db.commit()
+    except Exception:
+        db.rollback()
+    finally:
+        db.close()
+
+def verify_password(password):
+    """Return True if password matches the stored hash or the default."""
+    stored = _get_password_hash()
+    return check_password_hash(stored, password)
+
+def is_logged_in():
+    return session.get("user") == AUTH_USER
 
 @app.before_request
-def require_auth():
-    """Require login on every request, skip static files and favicon."""
-    if request.path in ("/static", "/favicon.ico"):
-        return
-    credentials = request.headers.get("Authorization")
-    if credentials != _AUTH_HEADER:
-        return _unauthorized()
+def require_login():
+    """Redirect unauthenticated users to /login (skip static, favicon, login itself)."""
+    if request.endpoint in ("login", "static") or request.path == "/favicon.ico":
+        return None
+    if not is_logged_in():
+        return redirect("/login")
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if request.method == "POST":
+        user = request.form.get("user", "").strip()
+        password = request.form.get("password", "")
+        if user == AUTH_USER and verify_password(password):
+            session["user"] = AUTH_USER
+            return redirect("/")
+        return render_template_string(LOGIN_TEMPLATE, error="Неверный логин или пароль")
+    return render_template_string(LOGIN_TEMPLATE, error=None)
+
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    return redirect("/login")
 
 
-def _unauthorized():
-    return (
-        "Авторизация требуется",
-        401,
-        {"WWW-Authenticate": 'Basic realm="CRM"'},
+@app.route("/profile", methods=["GET", "POST"])
+def profile():
+    """Show the profile page and handle password change."""
+    ok = error = None
+    if request.method == "POST":
+        current = request.form.get("current", "")
+        new = request.form.get("new", "")
+        confirm = request.form.get("confirm", "")
+        if not verify_password(current):
+            error = "Текущий пароль неверен."
+        elif len(new) < 6:
+            error = "Новый пароль должен содержать минимум 6 символов."
+        elif new != confirm:
+            error = "Новый пароль и подтверждение не совпадают."
+        else:
+            _save_password_hash(generate_password_hash(new))
+            ok = "Пароль успешно изменён. Используйте его при следующем входе."
+    return render_template_string(
+        PROFILE_TEMPLATE,
+        user=session.get("user"),
+        ok=ok,
+        error=error,
+        active="profile",
     )
 
 
@@ -125,6 +217,15 @@ def init_db():
         )
         """
     )
+    # Settings table: stores the password hash (so it can be changed from the UI)
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
     conn.commit()
     conn.close()
 
@@ -132,14 +233,15 @@ def init_db():
 # --- Shared page parts (styles + navigation) ---------------------------------
 
 STYLE_HTML = """
+    * { box-sizing: border-box; }
     body { font-family: Arial, sans-serif; max-width: 900px; margin: 30px auto; padding: 0 15px; }
     h1 { color: #333; }
     table { border-collapse: collapse; width: 100%; margin-bottom: 30px; }
     th, td { border: 1px solid #ccc; padding: 8px 10px; text-align: left; }
     th { background: #f2f2f2; }
     form { display: flex; flex-direction: column; gap: 10px; max-width: 400px; }
-    input, textarea, select { padding: 8px; border: 1px solid #ccc; border-radius: 4px; }
-    button { padding: 10px; background: #2c7be5; color: #fff; border: none; border-radius: 4px; cursor: pointer; }
+    input, textarea, select { padding: 8px; border: 1px solid #ccc; border-radius: 4px; font-size: 15px; }
+    button { padding: 10px; background: #2c7be5; color: #fff; border: none; border-radius: 4px; cursor: pointer; font-size: 15px; }
     button:hover { background: #1a5fc4; }
     .actions { white-space: nowrap; }
     .actions form { display: inline; }
@@ -149,9 +251,12 @@ STYLE_HTML = """
     .btn-danger { background: #d9534f; }
     .btn-danger:hover { background: #c9302c; }
     a.btn-link { color: #2c7be5; }
-    nav { display: flex; gap: 8px; margin-bottom: 25px; }
+    nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 25px; align-items: stretch; }
     nav a { padding: 8px 16px; background: #eee; border-radius: 4px; text-decoration: none; color: #333; }
     nav a.active { background: #2c7be5; color: #fff; }
+    .logout-form { display: inline; max-width: none; margin: 0; }
+    .logout-btn { padding: 8px 16px; background: #eee; color: #d9534f; border-radius: 4px; font-size: 15px; }
+    .logout-btn:hover { background: #f2dede; color: #a94442; }
     .badge { padding: 3px 8px; border-radius: 10px; font-size: 13px; }
     .badge-new { background: #d9edf7; }
     .badge-work { background: #fcf8e3; }
@@ -166,6 +271,29 @@ STYLE_HTML = """
     .flash-ok { background: #dff0d8; color: #3c763d; }
     .flash-fail { background: #f2dede; color: #a94442; }
     .muted { color: #777; font-size: 14px; }
+    .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; margin-bottom: 30px; }
+    .table-wrap table { margin-bottom: 0; }
+    .auth-card { max-width: 380px; margin: 60px auto; padding: 28px; background: #fff; border: 1px solid #e3e3e3; border-radius: 10px; box-shadow: 0 2px 12px rgba(0,0,0,0.06); }
+    .auth-card h1 { font-size: 22px; margin-top: 0; text-align: center; }
+    .auth-card form { max-width: 100%; }
+    .auth-card label { font-size: 14px; color: #555; }
+    .auth-card button { width: 100%; margin-top: 4px; }
+    .auth-error { background: #f2dede; color: #a94442; padding: 10px 14px; border-radius: 4px; margin-bottom: 16px; font-size: 14px; }
+    .auth-ok { background: #dff0d8; color: #3c763d; padding: 10px 14px; border-radius: 4px; margin-bottom: 16px; font-size: 14px; }
+    @media (max-width: 640px) {
+        body { margin: 12px auto; padding: 0 10px; }
+        h1 { font-size: 22px; }
+        h2 { font-size: 18px; }
+        nav { gap: 6px; }
+        nav a, .logout-btn { flex: 1 1 auto; text-align: center; padding: 9px 10px; }
+        .logout-form { flex: 1 1 auto; display: flex; }
+        .logout-btn { width: 100%; }
+        th, td { padding: 6px 8px; font-size: 14px; }
+        .table-wrap table { min-width: 560px; }
+        form { max-width: 100%; }
+        .auth-card { margin: 20px auto; padding: 20px; }
+        .btn-small { font-size: 12px; padding: 6px 8px; }
+    }
 """
 
 # "active" highlights the current tab; it is passed from each route
@@ -173,6 +301,10 @@ NAV_HTML = """
 <nav>
   <a href="/" class="{{ 'active' if active == 'clients' }}">Клиенты</a>
   <a href="/orders" class="{{ 'active' if active == 'orders' }}">Заказы</a>
+  <a href="/profile" class="{{ 'active' if active == 'profile' }}">Профиль</a>
+  <form method="post" action="/logout" class="logout-form">
+    <button type="submit" class="logout-btn">Выйти</button>
+  </form>
 </nav>
 """
 
@@ -181,9 +313,61 @@ def page_shell(title):
     """Common head of every page: <head> with styles + navigation bar."""
     return (
         '<!doctype html>\n<html lang="ru">\n<head>\n'
-        '<meta charset="utf-8">\n<title>' + title + "</title>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '<title>' + title + "</title>\n"
         "<style>" + STYLE_HTML + "</style>\n</head>\n<body>\n"
     ) + NAV_HTML
+
+
+# --- Login page ----------------------------------------------------------------
+
+LOGIN_TEMPLATE = """
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CRM — Вход</title>
+<style>""" + STYLE_HTML + """</style>
+</head>
+<body>
+  <div class="auth-card">
+    <h1>Вход в CRM</h1>
+    {% if error %}<div class="auth-error">{{ error }}</div>{% endif %}
+    <form method="post" action="/login">
+      <label for="user">Логин</label>
+      <input type="text" id="user" name="user" placeholder="admin" autocomplete="username" required autofocus>
+      <label for="password">Пароль</label>
+      <input type="password" id="password" name="password" placeholder="••••••" autocomplete="current-password" required>
+      <button type="submit">Войти</button>
+    </form>
+  </div>
+</body>
+</html>
+"""
+
+
+# --- Profile / change password page -------------------------------------------
+
+PROFILE_TEMPLATE = page_shell("CRM — Профиль") + """
+  <h1>Профиль</h1>
+
+  {% if ok %}<p class="flash flash-ok">{{ ok }}</p>{% endif %}
+  {% if error %}<p class="flash flash-fail">{{ error }}</p>{% endif %}
+
+  <p class="muted">Логин: <b>{{ user }}</b></p>
+
+  <h2>Сменить пароль</h2>
+  <form method="post" action="/profile">
+    <input type="password" name="current" placeholder="Текущий пароль" autocomplete="current-password" required>
+    <input type="password" name="new" placeholder="Новый пароль (мин. 6 символов)" autocomplete="new-password" required>
+    <input type="password" name="confirm" placeholder="Повторите новый пароль" autocomplete="new-password" required>
+    <button type="submit">Сохранить новый пароль</button>
+  </form>
+</body>
+</html>
+"""
 
 
 # --- Clients list page --------------------------------------------------------
@@ -191,6 +375,7 @@ def page_shell(title):
 PAGE_TEMPLATE = page_shell("CRM — Клиенты") + """
   <h1>Клиенты ({{ clients|length }})</h1>
 
+  <div class="table-wrap">
   <table>
     <tr><th>Имя</th><th>Телефон</th><th>Email</th><th>Комментарий</th><th>Действия</th></tr>
     {% for c in clients %}
@@ -210,6 +395,7 @@ PAGE_TEMPLATE = page_shell("CRM — Клиенты") + """
     <tr><td colspan="5">Пока нет ни одного клиента</td></tr>
     {% endfor %}
   </table>
+  </div>
 
   <h2>Добавить клиента</h2>
   <form method="post" action="/add">
@@ -254,6 +440,7 @@ ORDERS_TEMPLATE = page_shell("CRM — Заказы") + """
   <p class="flash flash-fail">Не указан email получателя.</p>
   {% endif %}
 
+  <div class="table-wrap">
   <table>
     <tr><th>№</th><th>Клиент</th><th>Товар/услуга</th><th>Кол-во</th><th>Сумма</th><th>Статус</th><th>Дата создания</th><th>Действия</th></tr>
     {% for o in orders %}
@@ -274,6 +461,7 @@ ORDERS_TEMPLATE = page_shell("CRM — Заказы") + """
     <tr><td colspan="8">Пока нет ни одного заказа</td></tr>
     {% endfor %}
   </table>
+  </div>
 
   <h2>Добавить заказ</h2>
   {% if clients %}
